@@ -166,7 +166,7 @@ def read_site ( network, path ) :
 
   # skupper-site.yaml ----------------------------------------
   file_name = config_dir + '/skupper-site.yaml'
-  read_skupper_site_yaml ( site, file_name )
+  #read_skupper_site_yaml ( site, file_name )
 
   # skupper-internal.yaml ----------------------------------------
   file_name = config_dir + '/skupper-internal.yaml'
