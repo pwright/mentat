@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 
-import yaml
-import os
+import glob
 import json
+import os
 import pprint
+
+import yaml
 
 import new
 
@@ -54,53 +56,129 @@ def get_dirs ( root ) :
 
 
 
+def _first_existing(paths):
+  for candidate in paths:
+    if candidate and os.path.isfile(candidate):
+      return candidate
+  return None
+
+
+
+def _first_glob(patterns):
+  for pattern in patterns:
+    matches = glob.glob(pattern)
+    if matches:
+      return matches[0]
+  return None
+
+
+
+def _extract_router_ips(pod_yaml_data):
+  metadata = pod_yaml_data.get('metadata', {})
+  annotations = metadata.get('annotations', {})
+  network_status_str = annotations.get('k8s.v1.cni.cncf.io/network-status')
+  if network_status_str:
+    try:
+      network_status = json.loads(network_status_str)
+    except json.JSONDecodeError:
+      network_status = []
+    for item in network_status:
+      ips = item.get('ips', [])
+      if ips:
+        return ips
+
+  status_data = pod_yaml_data.get('status', {})
+  pod_ip = status_data.get('podIP')
+  if pod_ip:
+    return [pod_ip]
+  pod_ips = status_data.get('podIPs', [])
+  if isinstance(pod_ips, list):
+    collected = []
+    for ip_entry in pod_ips:
+      if isinstance(ip_entry, dict) and 'ip' in ip_entry:
+        collected.append(ip_entry['ip'])
+      elif isinstance(ip_entry, str):
+        collected.append(ip_entry)
+    if collected:
+      return collected
+  return []
+
+
+
 def get_site_routers ( site_path ) :
   site_name = site_path.split('/')[-1]
-  #print ( f"get_site_routers {site_path} --> {site_name}" )
-  site_subdirs = get_dirs ( site_path )
   routers = []
-  if "pods" in site_subdirs :
-    pods_path = f"{site_path}/pods"
-    pods = get_dirs ( pods_path )
-    for pod in pods :
-      #print ( f"pod: {pod} " )
-      if pod.startswith ( "skupper-router" ) :
-        pod_path = f"{pods_path}/{pod}"
-        pod_yaml_file = f"{pod_path}/pod.yaml"
-        with open (pod_yaml_file, 'r') as file:
-          pod_yaml_data = yaml.safe_load ( file )
-          if 'metadata' in pod_yaml_data :
-            metadata = pod_yaml_data['metadata']
-            if 'annotations' in metadata :
-              annotations = metadata['annotations']
-              if 'k8s.v1.cni.cncf.io/network-status' in annotations:
-                network_status_str = annotations['k8s.v1.cni.cncf.io/network-status']
-                network_status = json.loads(network_status_str)
-                ip = next((item.get('ips', []) for item in network_status), [])
-                router = new.new_router ( pod, site_name )
-                router['pod_path'] = pod_path
-                router['ip']       = ip
-                routers.append ( router )
+  pods_path = os.path.join(site_path, "pods")
+  resources_path = os.path.join(site_path, "resources")
+
+  if os.path.isdir(pods_path):
+    for pod in get_dirs(pods_path):
+      if not pod.startswith("skupper-router"):
+        continue
+      pod_yaml_file = os.path.join(pods_path, pod, "pod.yaml")
+      if not os.path.isfile(pod_yaml_file):
+        continue
+      with open(pod_yaml_file, 'r') as file:
+        pod_yaml_data = yaml.safe_load(file)
+      router = new.new_router(pod, site_name)
+      router['pod_path'] = pod_yaml_file
+      router['ip'] = _extract_router_ips(pod_yaml_data)
+      routers.append(router)
+
+  elif os.path.isdir(resources_path):
+    for resource in os.listdir(resources_path):
+      if not resource.startswith("Pod-skupper-router"):
+        continue
+      pod_yaml_file = os.path.join(resources_path, resource)
+      with open(pod_yaml_file, 'r') as file:
+        pod_yaml_data = yaml.safe_load(file)
+      metadata = pod_yaml_data.get('metadata', {})
+      router_name = metadata.get('name')
+      if not router_name:
+        router_name = resource.removeprefix("Pod-").removesuffix(".yaml")
+      router = new.new_router(router_name, site_name)
+      router['pod_path'] = pod_yaml_file
+      router['ip'] = _extract_router_ips(pod_yaml_data)
+      routers.append(router)
+
   return routers
 
 
 
 def get_service_controller ( site_path, site_name ) :
   service_controller = new.new_service_controller()
-  site_subdirs = get_dirs ( site_path )
-  if "pods" in site_subdirs :
-    pods_path = f"{site_path}/pods"
+  pods_path = os.path.join(site_path, "pods")
+  resources_path = os.path.join(site_path, "resources")
+
+  if os.path.isdir(pods_path):
     for sc_path in get_dirs(pods_path) :
-      if sc_path.startswith('skupper-service-controller') :
-        pod_yaml_path = f"{pods_path}/{sc_path}/pod.yaml"
-        with open (pod_yaml_path, 'r') as file:
-          pod_yaml_data = yaml.safe_load ( file )
-          if 'status' in pod_yaml_data :
-            status_data = pod_yaml_data['status']
-            if 'podIP' in status_data :
-              service_controller['pod_ip']   = status_data['podIP']
-              service_controller['pod_path'] = pod_yaml_path
-              service_controller['name']     = f"{sc_path} {site_name}"
+      if not sc_path.startswith('skupper-service-controller') :
+        continue
+      pod_yaml_path = os.path.join(pods_path, sc_path, "pod.yaml")
+      if not os.path.isfile(pod_yaml_path):
+        continue
+      with open (pod_yaml_path, 'r') as file:
+        pod_yaml_data = yaml.safe_load ( file )
+      status_data = pod_yaml_data.get('status', {})
+      if 'podIP' in status_data :
+        service_controller['pod_ip']   = status_data['podIP']
+        service_controller['pod_path'] = pod_yaml_path
+        service_controller['name']     = f"{sc_path} {site_name}"
+
+  elif os.path.isdir(resources_path):
+    pattern = os.path.join(resources_path, 'Pod-skupper-service-controller*.yaml')
+    for pod_yaml_path in glob.glob(pattern):
+      with open (pod_yaml_path, 'r') as file:
+        pod_yaml_data = yaml.safe_load ( file )
+      metadata = pod_yaml_data.get('metadata', {})
+      sc_name = metadata.get('name')
+      status_data = pod_yaml_data.get('status', {})
+      pod_ip = status_data.get('podIP')
+      if pod_ip:
+        service_controller['pod_ip']   = pod_ip
+        service_controller['pod_path'] = pod_yaml_path
+        service_controller['name']     = f"{sc_name or 'skupper-service-controller'} {site_name}"
+        break
 
   return service_controller
 
@@ -123,9 +201,13 @@ def get_service_controller ( site_path, site_name ) :
 
 
 def read_skupper_site_yaml ( site, file_name ) :
+  if not file_name or not os.path.isfile(file_name):
+    print ( f"read_skupper_site_yaml info: file not found for site {site['name']}" )
+    return
+
   with open (file_name, 'r') as file:
     yaml_data = yaml.safe_load ( file )
-    yaml_data_data = yaml_data['data']
+    yaml_data_data = yaml_data.get('data', {})
 
     if 'ingress-host' in yaml_data_data:
       site['ingress-host'] = yaml_data_data['ingress-host']
@@ -135,26 +217,31 @@ def read_skupper_site_yaml ( site, file_name ) :
 
 
 def read_skupper_internal_yaml ( site, file_name ) :
+  if not file_name or not os.path.isfile(file_name):
+    print ( f"read_skupper_internal_yaml info: file not found for site {site['name']}" )
+    return
+
   with open (file_name, 'r') as file:
     yaml_data = yaml.safe_load ( file )
-    yaml_data_data = yaml_data['data']
-    for key in yaml_data_data :
-      router_json_str  = yaml_data_data['skrouterd.json']
-      router_json_data = json.loads(router_json_str)
-      for i in range(len(router_json_data)) :
-        # Each element of this list is itself a list with 2 places:
-        # the name of the item, and a dictionary with all its data. 
-        match router_json_data[i][0] :
-          case 'listener' :
-            listener = new.new_listener()
-            listener_data = router_json_data[i][1]
-            listener.update ( { k: listener_data[k] for k in ['name', 'port', 'role'] if k in listener_data } )
-            site['listeners'].append(listener)
-          case 'connector' :
-            connector = new.new_connector()
-            connector_data = router_json_data[i][1]
-            connector.update ( { k: connector_data[k] for k in ['host', 'name', 'port', 'role'] if k in connector_data } )
-            site['connectors'].append(connector)
+    yaml_data_data = yaml_data.get('data', {})
+    if 'skrouterd.json' not in yaml_data_data:
+      print ( f"read_skupper_internal_yaml info: skrouterd.json not found in file {file_name}" )
+      return
+
+    router_json_str  = yaml_data_data['skrouterd.json']
+    router_json_data = json.loads(router_json_str)
+    for item in router_json_data :
+      if len(item) < 2:
+        continue
+      entry_type, entry_data = item[0], item[1]
+      if entry_type == 'listener' :
+        listener = new.new_listener()
+        listener.update ( { k: entry_data[k] for k in ['name', 'port', 'role'] if k in entry_data } )
+        site['listeners'].append(listener)
+      elif entry_type == 'connector' :
+        connector = new.new_connector()
+        connector.update ( { k: entry_data[k] for k in ['host', 'name', 'port', 'role'] if k in entry_data } )
+        site['connectors'].append(connector)
 
 
 
@@ -162,15 +249,30 @@ def read_site ( network, path ) :
   site_name = path.split('/')[-1]
   site = new.new_site ( site_name, path )
 
-  config_dir = path + '/configmaps'
+  configmaps_dir = os.path.join(path, 'configmaps')
+  resources_dir  = os.path.join(path, 'resources')
 
   # skupper-site.yaml ----------------------------------------
-  file_name = config_dir + '/skupper-site.yaml'
-  #read_skupper_site_yaml ( site, file_name )
+  site_file = _first_existing([
+    os.path.join(configmaps_dir, 'skupper-site.yaml')
+  ])
+  if not site_file and os.path.isdir(resources_dir):
+    site_file = _first_glob([
+      os.path.join(resources_dir, 'Configmap-skupper-site*.yaml'),
+      os.path.join(resources_dir, 'ConfigMap-skupper-site*.yaml')
+    ])
+  read_skupper_site_yaml ( site, site_file )
 
   # skupper-internal.yaml ----------------------------------------
-  file_name = config_dir + '/skupper-internal.yaml'
-  read_skupper_internal_yaml ( site, file_name )
+  internal_file = _first_existing([
+    os.path.join(configmaps_dir, 'skupper-internal.yaml')
+  ])
+  if not internal_file and os.path.isdir(resources_dir):
+    internal_file = _first_glob([
+      os.path.join(resources_dir, 'Configmap-skupper-internal*.yaml'),
+      os.path.join(resources_dir, 'ConfigMap-skupper-internal*.yaml')
+    ])
+  read_skupper_internal_yaml ( site, internal_file )
 
   site['routers']            = get_site_routers ( path )
   site['service_controller'] = get_service_controller ( path, site['name'] )
@@ -183,10 +285,14 @@ def read_site ( network, path ) :
 
 def read_network ( network ) :
   root = network['root']
-  for dir in os.listdir ( root ) :
+  for dir in sorted(os.listdir ( root )) :
+    if dir == 'versions':
+      continue
     site_path = os.path.join (root, dir)
-    if os.path.isdir ( site_path ) :
-      read_site ( network, site_path )
-
-
-
+    if not os.path.isdir ( site_path ):
+      continue
+    has_pods = os.path.isdir(os.path.join(site_path, 'pods'))
+    has_resources = os.path.isdir(os.path.join(site_path, 'resources'))
+    if not (has_pods or has_resources):
+      continue
+    read_site ( network, site_path )

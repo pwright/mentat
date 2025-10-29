@@ -74,34 +74,73 @@ def read_events ( mentat ) :
   site_names = get_dirs(mentat['root'])
   for site_name in site_names :
     site_root = f"{mentat['root']}/{site_name}"
+    pods_path = os.path.join(site_root, 'pods')
+    logs_root = os.path.join(site_root, 'logs')
+    if not (os.path.isdir(pods_path) or os.path.isdir(logs_root)):
+      continue
     print ( f"site_root == {site_root}" )
-    site = new.new_site ( site_name, site_root )
-    mentat['sites'].append(site)
-    pods_path = f"{mentat['root']}/{site_name}/pods"
-    pod_names = get_dirs(pods_path)
-    for pod_name in pod_names :
-      if pod_name.startswith('skupper-router') :
-        router = new.new_router ( pod_name, site_name )
-        site['routers'].append ( router )
-        logs_path = f"{pods_path}/{pod_name}/logs"
-        file_names = os.listdir(logs_path)
-        for basename in file_names :
-          if basename.startswith ( 'router-logs' ) :
-            file_name = f"{logs_path}/{basename}"
-            # There may be two files that both start with 
-            # this prefix:
-            #   router-logs-previous.txt, and
-            #   router-logs.txt
-            # We want both.
-            # It doesn't matter in which order we read them,
-            # since the events will all eventually be sorted
-            # into chronological order.
-            if basename == 'router-logs-previous.txt' :
-              print ( f"mentat info: main: reading previous events for router {router['name']}" )
-              read_router_log ( mentat, router, file_name, router['previous_events'], 'previous' )  
-            elif basename == 'router-logs.txt' :
-              print ( f"mentat info: main: reading latest events for router {router['name']}" )
-              read_router_log ( mentat, router, file_name, router['current_events'], None )  
+    site = next((s for s in mentat['sites'] if s['name'] == site_name), None)
+    if site is None :
+      site = new.new_site ( site_name, site_root )
+      mentat['sites'].append(site)
+
+    if site.get('routers') is None :
+      site['routers'] = []
+    router_by_name = {}
+    for router in site['routers'] :
+      router['current_events']  = []
+      router['previous_events'] = []
+      router_by_name[router['name']] = router
+
+    if os.path.isdir(pods_path):
+      pod_names = get_dirs(pods_path)
+      for pod_name in pod_names :
+        if not pod_name.startswith('skupper-router') :
+          continue
+        router = router_by_name.get(pod_name)
+        if router is None :
+          router = new.new_router ( pod_name, site_name )
+          site['routers'].append ( router )
+          router_by_name[pod_name] = router
+        logs_path = os.path.join(pods_path, pod_name, 'logs')
+        if not os.path.isdir(logs_path):
+          continue
+        for basename in os.listdir(logs_path) :
+          if not basename.startswith ( 'router-logs' ) :
+            continue
+          file_name = os.path.join(logs_path, basename)
+          if basename == 'router-logs-previous.txt' :
+            print ( f"mentat info: main: reading previous events for router {router['name']}" )
+            read_router_log ( mentat, router, file_name, router['previous_events'], 'previous' )  
+          elif basename == 'router-logs.txt' :
+            print ( f"mentat info: main: reading latest events for router {router['name']}" )
+            read_router_log ( mentat, router, file_name, router['current_events'], None )  
+    elif os.path.isdir(logs_root):
+      router_files = {}
+      for basename in os.listdir(logs_root):
+        if not basename.startswith('skupper-router'):
+          continue
+        if not basename.endswith('.txt'):
+          continue
+        stem = basename[:-4]
+        if stem.endswith('-router-previous'):
+          router_name = stem[:-len('-router-previous')]
+          router_files.setdefault(router_name, {})['previous'] = os.path.join(logs_root, basename)
+        elif stem.endswith('-router'):
+          router_name = stem[:-len('-router')]
+          router_files.setdefault(router_name, {})['current'] = os.path.join(logs_root, basename)
+      for router_name, files in router_files.items():
+        router = router_by_name.get(router_name)
+        if router is None :
+          router = new.new_router ( router_name, site_name )
+          site['routers'].append ( router )
+          router_by_name[router_name] = router
+        if 'previous' in files :
+          print ( f"mentat info: main: reading previous events for router {router['name']}" )
+          read_router_log ( mentat, router, files['previous'], router['previous_events'], 'previous' )
+        if 'current' in files :
+          print ( f"mentat info: main: reading latest events for router {router['name']}" )
+          read_router_log ( mentat, router, files['current'], router['current_events'], None )
 
   # Sort the unified list in chronological order
   print ( f"mentat info: sorting events" )
@@ -142,7 +181,6 @@ def main ( ) :
 
 if __name__ == '__main__':
   main()
-
 
 
 
